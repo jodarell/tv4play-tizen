@@ -17,7 +17,7 @@ var PROBE = `(() => {
   return { hash: location.hash, time: v ? v.currentTime : null, playing: !!v && !v.paused && v.readyState >= 3 && !v.seeking,
     muted: v && v.muted, cover: cover ? cover.textContent : null, playhead: t && t.playhead, duration: t && t.duration,
     live: t && t.isLive, ad: !!(t && (t.videoAd || t.adBreakMarker)), pauseAd: !!(p && p.pauseAd), pauseAdPicture: img > 0,
-    label: /Annons/.test(document.body.innerText), stats: m && m.stats };
+    label: /Annons/.test(document.body.innerText), stats: m && m.stats, events: m && m.events };
 })()`;
 
 async function until(sim, seconds, what, test) {
@@ -55,6 +55,28 @@ async function seekTo(sim, playhead) {
   await sim.evaluate('void __tv4play.state().playback().controls.seek(' + playhead + ')');
 }
 
+// Where the video got going after each seek, recorded in the page. Asking for the position from
+// here would add however long a busy computer takes to answer.
+async function recordPlaces(sim) {
+  await sim.evaluate(`(() => { window.__places = [];
+    const v = document.querySelector('video:not(#splash-screen-video)');
+    v.addEventListener('seeked', () => window.__places.push(v.currentTime)); })()`);
+}
+
+// Presses fast forward on the remote until the target is well past the break, as a viewer does.
+async function fastForward(sim) {
+  await until(sim, 40, 'programme after the opening ads', function (x) { return x.playing && x.time > 21 && x.cover === null; });
+  await sim.evaluate("localStorage.removeItem('player-sdk.ait')");
+  await recordPlaces(sim);
+  for (var i = 0; i < 10; i++) { await sim.key('MediaFastForward', 417); await sleep(150); }
+  var shown = await adSeconds(sim, 6);
+  var s = await until(sim, 20, 'the programme past the break', function (x) { return x.playing && x.time > 95 && x.cover === null; });
+  var places = await sim.evaluate('__places');
+  check(s.time < 110 && !s.muted && !s.stats.failedJumps && !s.stats.restarts, 'should land where the viewer aimed, with sound', s);
+  check(shown === 0 && places.length === 1, 'should load only the place aimed at, and no ads', { ads: shown, loaded: places });
+  return shown + ' s of ads, 1 place loaded, landed at ' + Math.round(s.playhead) + ' s';
+}
+
 var tests = {
   'control: without the module the ads play': {
     options: { fake: 'vod', module: false },
@@ -85,6 +107,35 @@ var tests = {
       return shown + ' s of ads seen, ' + s.stats.jumped + ' breaks jumped';
     }
   },
+  'on demand: fast forward past a break, Yospace': {
+    // What went wrong on the TV with 0.1.0: the ad screen flashed, and the TV got stuck on the next ad.
+    options: { fake: 'vod', provider: 'yospace', tizen: false, slow: { part: 'test-streams.mux.dev', ms: 1000 } },
+    run: fastForward
+  },
+  'on demand: fast forward past a break, Prism': {
+    options: { fake: 'vod', tizen: false, slow: { part: 'test-streams.mux.dev', ms: 1000 } },
+    run: fastForward
+  },
+  'on demand: a video that gets stuck after a jump is started again': {
+    options: { fake: 'vod', provider: 'yospace' },
+    run: async function (sim) {
+      await until(sim, 30, 'programme', function (x) { return x.playing && x.time > 21; });
+      // Lose all video data after the next seek, so that the picture stays frozen until someone seeks again.
+      await sim.evaluate(`(() => { const real = SourceBuffer.prototype.appendBuffer; let lose = false;
+        const v = document.querySelector('video:not(#splash-screen-video)');
+        let since = 0;
+        v.addEventListener('seeking', () => { if (!lose) { lose = true; since = Date.now(); } else if (Date.now() - since > 3000) SourceBuffer.prototype.appendBuffer = real; });
+        SourceBuffer.prototype.appendBuffer = function (d) { if (!lose) return real.call(this, d); setTimeout(() => { this.dispatchEvent(new Event('updatestart')); this.dispatchEvent(new Event('update')); this.dispatchEvent(new Event('updateend')); }, 5); };
+      })()`);
+      await seekTo(sim, 70);
+      await sleep(4000);
+      var s = await sim.evaluate(PROBE);
+      check(!s.playing, 'the test should make the video stand still', s);
+      s = await until(sim, 25, 'the programme', function (x) { return x.playing && x.playhead > 70.5 && x.cover === null; });
+      check(s.stats.restarts > 0 && s.playhead < 75 && !s.muted, 'should start again where it was', s);
+      return 'started again at ' + s.playhead.toFixed(1) + ' s after ' + s.stats.restarts + ' attempt(s)';
+    }
+  },
   'on demand: a seek across a break lands where it was aimed': {
     options: { fake: 'vod' },
     run: async function (sim) {
@@ -104,9 +155,11 @@ var tests = {
     run: async function (sim) {
       await until(sim, 30, 'programme', function (x) { return x.playing && x.time > 20 && x.cover === null; });
       await seekTo(sim, 38);
+      await recordPlaces(sim);
       var s = await until(sim, 40, 'the programme after the middle break', function (x) { return x.playing && x.time > 90 && x.cover === null; });
-      check(s.time < 92 && s.stats.jumped === 2 && !s.stats.failedJumps, 'should wait and go on where the programme does', s);
-      return 'went on at ' + (s.time - 90).toFixed(1) + ' s after the break';
+      var place = (await sim.evaluate('__places')).pop();
+      check(place > 90 && place < 90.6 && s.stats.jumped === 2 && !s.stats.failedJumps, 'should wait and go on where the programme does', { place: place, s: s });
+      return 'went on at ' + (place - 90).toFixed(2) + ' s after the break';
     }
   },
   'on demand: only the current ad is known': {
@@ -114,10 +167,12 @@ var tests = {
     run: async function (sim) {
       var s = await until(sim, 30, 'programme after the opening ads', function (x) { return x.playing && x.time > 20 && x.cover === null; });
       await seekTo(sim, 38);
+      await recordPlaces(sim);
       await until(sim, 10, 'just before the middle break', function (x) { return x.playing && x.time > 57 && x.time < 60; });
       var t0 = Date.now();
       s = await until(sim, 20, 'programme after the middle break', function (x) { return x.playing && x.time > 90 && x.cover === null; });
-      check(!s.muted && s.stats.jumped >= 2 && s.time < 92, 'should land right where the programme goes on, with sound', s);
+      var place = (await sim.evaluate('__places')).pop();
+      check(!s.muted && s.stats.jumped >= 2 && place > 90 && place < 90.6, 'should land right where the programme goes on, with sound', { place: place, s: s });
       return 'through a 3-ad break in ' + ((Date.now() - t0) / 1000).toFixed(1) + ' s including lead-in';
     }
   },

@@ -19,6 +19,27 @@ var core = (function () {
     }).map(function (b) { return { start: b.breakStart, end: b.breakEnd }; });
   }
 
+  // "00:01:30.500" -> 90.5
+  function clockToSeconds(text) {
+    if (text === 'start') return 0;
+    var m = /^(\d+):(\d+):(\d+(?:\.\d+)?)$/.exec(text || '');
+    return m ? m[1] * 3600 + m[2] * 60 + Number(m[3]) : null;
+  }
+
+  // Ad breaks in a Yospace session answer (XML). Only on demand: live sessions, which have
+  // clock times in the stream element, count from another starting point. Returns null when
+  // the text is not such an answer.
+  function breaksFromYospace(xml) {
+    var stream = /<yospace:Stream\b[^>]*>/.exec(xml || '');
+    if (!stream || /\bpdtstart=/i.test(stream[0])) return null;
+    return (xml.match(/<vmap:AdBreak\b[\s\S]*?<\/vmap:AdBreak>/g) || []).map(function (part) {
+      if (/^<vmap:AdBreak\b[^>]*breakType="(nonlinear|display)"/i.test(part)) return null;
+      var start = clockToSeconds((/\btimeOffset="([^"]*)"/.exec(part) || [])[1]);
+      var length = clockToSeconds((/<yospace:AdBreak\b[^>]*\bduration="([^"]*)"/.exec(part) || [])[1]);
+      return start !== null && length ? { start: start, end: start + length } : null;
+    }).filter(Boolean);
+  }
+
   function mergeBreaks(known, added) {
     var out = known.slice();
     added.forEach(function (b) {
@@ -80,10 +101,33 @@ var core = (function () {
 
   // After a jump the app's state describes the old position until its next update. Acting on it
   // would jump a second time and skip part of the programme. The state is fresh once either
-  // position in it has changed.
-  function hasLanded(jump, timeline, videoTime, seeking) {
-    return !seeking && videoTime >= jump.to - 0.5 &&
+  // position in it has changed. The video may still be loading then.
+  function hasLanded(jump, timeline, videoTime) {
+    return videoTime >= jump.to - 0.5 &&
       (timeline.adPlayhead !== jump.adPlayhead || timeline.playhead !== jump.playhead);
+  }
+
+  // Watches whether the video gets going after a jump. `watch` is changed by each call.
+  // Returns 'wait', 'moving' (all well, stop watching) or 'kick' (stuck, seek again).
+  // ranges: the loaded parts, [[start, end], ...]. While video is still coming in for a place that
+  // hasn't loaded yet, the connection is slow and nothing is stuck.
+  var STUCK_MS = 6000;   // TV4's own player gives up at 10 s
+  function checkProgress(watch, now, videoTime, waitingForViewer, ranges) {
+    var step = videoTime - watch.time;
+    watch.time = videoTime;
+    var here = ranges.some(function (r) { return videoTime >= r[0] && videoTime < r[1] - 0.5; });
+    var loaded = JSON.stringify(ranges);
+    if (!here && watch.loaded && loaded !== watch.loaded) watch.since = now;
+    watch.loaded = loaded;
+    if (waitingForViewer || step < 0 || step > 2) { watch.since = now; watch.moved = 0; return 'wait'; }
+    if (step > 0) {
+      watch.since = now;
+      watch.moved += step;
+      return watch.moved > 1.5 ? 'moving' : 'wait';
+    }
+    if (now - watch.since < STUCK_MS) return 'wait';
+    watch.since = now;
+    return 'kick';
   }
 
   function formatTime(seconds) {
@@ -96,11 +140,13 @@ var core = (function () {
     LIVE_MARGIN: LIVE_MARGIN,
     PAST_END: PAST_END,
     breaksFromSession: breaksFromSession,
+    breaksFromYospace: breaksFromYospace,
     mergeBreaks: mergeBreaks,
     breakAt: breakAt,
     currentAd: currentAd,
     decide: decide,
     hasLanded: hasLanded,
+    checkProgress: checkProgress,
     formatTime: formatTime
   };
 })();

@@ -73,9 +73,46 @@ test('formats the countdown', () => {
 test('after a jump, a state that still describes the old ad is not acted on', () => {
   const before = vod({ videoAd: { duration: 15 }, adPlayhead: 1, playhead: 40 });
   const jump = { to: 90.15, adPlayhead: before.adPlayhead, playhead: before.playhead };
-  assert.equal(core.hasLanded(jump, before, 90.2, false), false);
-  assert.equal(core.hasLanded(jump, vod({ adPlayhead: null, playhead: 40.1 }), 90.2, false), true);
-  assert.equal(core.hasLanded(jump, vod({ videoAd: { duration: 10 }, adPlayhead: 0.15, playhead: 40 }), 90.2, false), true);
-  assert.equal(core.hasLanded(jump, vod({ adPlayhead: null, playhead: 40.1 }), 90.2, true), false);
-  assert.equal(core.hasLanded(jump, vod({ adPlayhead: 2, playhead: 40 }), 62, false), false);
+  assert.equal(core.hasLanded(jump, before, 90.2), false);
+  assert.equal(core.hasLanded(jump, vod({ adPlayhead: null, playhead: 40.1 }), 90.2), true);
+  assert.equal(core.hasLanded(jump, vod({ videoAd: { duration: 10 }, adPlayhead: 0.15, playhead: 40 }), 90.2), true);
+  assert.equal(core.hasLanded(jump, vod({ adPlayhead: 2, playhead: 40 }), 62), false);
+});
+
+test('break list from a Yospace session', function () {
+  var url = 'https://sim.tv4play.invalid/vod/yospace';
+  var xml = require('../tools/fake-stream.js').create('vod', 0, false, 'yospace')(url).body;
+  assert.deepEqual(core.breaksFromYospace(xml), [{ start: 0, end: 20 }, { start: 60, end: 90 }]);
+  assert.equal(core.breaksFromYospace('<vmap:VMAP><vmap:AdBreak breakType="display"/></vmap:VMAP>'), null, 'a pause ad is no session');
+  assert.equal(core.breaksFromYospace(xml.replace('<yospace:Stream ', '<yospace:Stream pdtstart="2026-12-23T12:00:00Z" ')), null, 'live is counted differently');
+  assert.deepEqual(core.breaksFromYospace(xml.replace('timeOffset="00:01:00.000"', 'timeOffset="end"')), [{ start: 0, end: 20 }], 'unknown times are left out');
+  assert.equal(core.breaksFromYospace(''), null);
+});
+
+test('a video that stands still after a jump is started again', function () {
+  var watch = { time: 90, since: 0, moved: 0 };
+  assert.equal(core.checkProgress(watch, 5900, 90, false, []), 'wait');
+  assert.equal(core.checkProgress(watch, 6000, 90, false, []), 'kick');
+  assert.equal(core.checkProgress(watch, 7000, 90, false, []), 'wait', 'gives the new attempt time');
+  assert.equal(core.checkProgress(watch, 7200, 90.2, false, []), 'wait');
+  assert.equal(core.checkProgress(watch, 9000, 91.6, false, []), 'moving');
+});
+
+test('a paused video or a new seek is not a stuck video', function () {
+  var watch = { time: 90, since: 0, moved: 0 };
+  assert.equal(core.checkProgress(watch, 60000, 90, true, []), 'wait');
+  assert.equal(core.checkProgress(watch, 65000, 90, false, []), 'wait', 'time paused does not count');
+  assert.equal(core.checkProgress(watch, 65900, 101, false, []), 'wait');
+  assert.equal(core.checkProgress(watch, 71000, 101, false, []), 'wait', 'the seek started a new wait');
+});
+
+test('slow loading is not a stuck video', function () {
+  var watch = { time: 90, since: 0, moved: 0 };
+  assert.equal(core.checkProgress(watch, 100, 90, false, [[0, 10]]), 'wait');
+  assert.equal(core.checkProgress(watch, 5000, 90, false, [[0, 20]]), 'wait');
+  assert.equal(core.checkProgress(watch, 9000, 90, false, [[0, 20]]), 'wait', 'video came in 4 s ago');
+  assert.equal(core.checkProgress(watch, 11000, 90, false, [[0, 20]]), 'kick', 'nothing for 6 s');
+  assert.equal(core.checkProgress(watch, 12000, 90, false, [[90, 100]]), 'wait');
+  assert.equal(core.checkProgress(watch, 16000, 90, false, [[90, 110]]), 'wait');
+  assert.equal(core.checkProgress(watch, 18000, 90, false, [[90, 120]]), 'kick', 'loaded here, but still not playing');
 });

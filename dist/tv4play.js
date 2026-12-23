@@ -21,6 +21,27 @@ var core = (function () {
     }).map(function (b) { return { start: b.breakStart, end: b.breakEnd }; });
   }
 
+  // "00:01:30.500" -> 90.5
+  function clockToSeconds(text) {
+    if (text === 'start') return 0;
+    var m = /^(\d+):(\d+):(\d+(?:\.\d+)?)$/.exec(text || '');
+    return m ? m[1] * 3600 + m[2] * 60 + Number(m[3]) : null;
+  }
+
+  // Ad breaks in a Yospace session answer (XML). Only on demand: live sessions, which have
+  // clock times in the stream element, count from another starting point. Returns null when
+  // the text is not such an answer.
+  function breaksFromYospace(xml) {
+    var stream = /<yospace:Stream\b[^>]*>/.exec(xml || '');
+    if (!stream || /\bpdtstart=/i.test(stream[0])) return null;
+    return (xml.match(/<vmap:AdBreak\b[\s\S]*?<\/vmap:AdBreak>/g) || []).map(function (part) {
+      if (/^<vmap:AdBreak\b[^>]*breakType="(nonlinear|display)"/i.test(part)) return null;
+      var start = clockToSeconds((/\btimeOffset="([^"]*)"/.exec(part) || [])[1]);
+      var length = clockToSeconds((/<yospace:AdBreak\b[^>]*\bduration="([^"]*)"/.exec(part) || [])[1]);
+      return start !== null && length ? { start: start, end: start + length } : null;
+    }).filter(Boolean);
+  }
+
   function mergeBreaks(known, added) {
     var out = known.slice();
     added.forEach(function (b) {
@@ -82,10 +103,33 @@ var core = (function () {
 
   // After a jump the app's state describes the old position until its next update. Acting on it
   // would jump a second time and skip part of the programme. The state is fresh once either
-  // position in it has changed.
-  function hasLanded(jump, timeline, videoTime, seeking) {
-    return !seeking && videoTime >= jump.to - 0.5 &&
+  // position in it has changed. The video may still be loading then.
+  function hasLanded(jump, timeline, videoTime) {
+    return videoTime >= jump.to - 0.5 &&
       (timeline.adPlayhead !== jump.adPlayhead || timeline.playhead !== jump.playhead);
+  }
+
+  // Watches whether the video gets going after a jump. `watch` is changed by each call.
+  // Returns 'wait', 'moving' (all well, stop watching) or 'kick' (stuck, seek again).
+  // ranges: the loaded parts, [[start, end], ...]. While video is still coming in for a place that
+  // hasn't loaded yet, the connection is slow and nothing is stuck.
+  var STUCK_MS = 6000;   // TV4's own player gives up at 10 s
+  function checkProgress(watch, now, videoTime, waitingForViewer, ranges) {
+    var step = videoTime - watch.time;
+    watch.time = videoTime;
+    var here = ranges.some(function (r) { return videoTime >= r[0] && videoTime < r[1] - 0.5; });
+    var loaded = JSON.stringify(ranges);
+    if (!here && watch.loaded && loaded !== watch.loaded) watch.since = now;
+    watch.loaded = loaded;
+    if (waitingForViewer || step < 0 || step > 2) { watch.since = now; watch.moved = 0; return 'wait'; }
+    if (step > 0) {
+      watch.since = now;
+      watch.moved += step;
+      return watch.moved > 1.5 ? 'moving' : 'wait';
+    }
+    if (now - watch.since < STUCK_MS) return 'wait';
+    watch.since = now;
+    return 'kick';
   }
 
   function formatTime(seconds) {
@@ -98,11 +142,13 @@ var core = (function () {
     LIVE_MARGIN: LIVE_MARGIN,
     PAST_END: PAST_END,
     breaksFromSession: breaksFromSession,
+    breaksFromYospace: breaksFromYospace,
     mergeBreaks: mergeBreaks,
     breakAt: breakAt,
     currentAd: currentAd,
     decide: decide,
     hasLanded: hasLanded,
+    checkProgress: checkProgress,
     formatTime: formatTime
   };
 })();
@@ -189,7 +235,7 @@ var appState = (function () {
   if (window.top !== window || window.__tv4play) return;
   if (!/(^|\.)(tv4play\.se|smart-tv\.a2d\.tv)$/.test(location.hostname)) return;
 
-  var VERSION = '0.1.0';
+  var VERSION = '0.1.1';
   var TICK = 150;
   var STORAGE_KEY = 'tv4play-tizen';
   var KEY = { left: 37, up: 38, right: 39, down: 40, ok: 13, back: 10009, backspace: 8, escape: 27, blue: 406 };
@@ -203,24 +249,47 @@ var appState = (function () {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch (e) { /* keep for this session */ }
   }
 
-  var stats = { jumped: 0, covered: 0, pauseAds: 0, failedJumps: 0, last: '' };
+  var stats = { jumped: 0, covered: 0, pauseAds: 0, failedJumps: 0, restarts: 0, last: '' };
+
+  // The latest events, shown in the panel, to make a photo of it useful when something goes wrong.
+  var events = [];
+  function note(text) {
+    events.push(new Date().toTimeString().slice(0, 8) + ' ' + text);
+    if (events.length > 6) events.shift();
+  }
 
   // ---- Network: learn where breaks end, and stop pause ads ----------------------------
 
   var breaks = [];
   var pauseAdUrls = [];
+  var programme = null;
 
   function isPauseAdRequest(url) {
     return /^https:\/\/[^/]+\.v\.fwmrm\.net\/ad\/g\//.test(url) || pauseAdUrls.indexOf(url) >= 0;
   }
 
+  // A new programme: what we know about the previous one no longer applies.
+  function noticeProgramme(url) {
+    var m = /playback3\.a2d\.tv\/play\/([^/?]+)/.exec(url);
+    if (!m || m[1] === programme) return;
+    programme = m[1]; breaks = []; pauseAdUrls = [];
+  }
+
   function learnFrom(url, response) {
     var type = response.headers.get('content-type') || '';
+    if (/xml/.test(type) || /yospace/.test(url)) {
+      response.clone().text().then(function (text) {
+        var found = core.breaksFromYospace(text);
+        if (found) breaks = found;
+      })['catch'](function () { /* aborted */ });
+      return;
+    }
     if (type.indexOf('json') < 0 || /graphql/.test(url)) return;
     response.clone().json().then(function (json) {
       if (!json || typeof json !== 'object') return;
       if (json.pause_ad && json.pause_ad.url) pauseAdUrls.push(json.pause_ad.url);
-      breaks = core.mergeBreaks(breaks, core.breaksFromSession(json));
+      // A session answer has the full list, later answers during live playback add to it.
+      breaks = core.mergeBreaks(json.trackingData ? [] : breaks, core.breaksFromSession(json));
     })['catch'](function () { /* not JSON after all */ });
   }
 
@@ -232,6 +301,7 @@ var appState = (function () {
         stats.pauseAds++;
         return Promise.reject(new TypeError('Failed to fetch'));
       }
+      noticeProgramme(url);
       var result = realFetch.apply(this, arguments);
       result.then(function (response) { learnFrom(url, response); })['catch'](function () { /* the app handles it */ });
       return result;
@@ -270,18 +340,40 @@ var appState = (function () {
   var firstSeen = {};    // when our own break list first said "ad"
   var coveredBreak = null;
   var MAX_ATTEMPTS = 12; // a long break can need one jump per ad
+  var watch = null;      // after a jump, until the video is running again
+  var MAX_KICKS = 3;
 
   function reset(newVideo) {
     hideCover(video);
     video = newVideo;
-    state = null; lookAgainAt = 0; jump = null; attempts = {}; firstSeen = {}; coveredBreak = null;
-    if (!newVideo) { breaks = []; pauseAdUrls = []; }
+    state = null; lookAgainAt = 0; jump = null; attempts = {}; firstSeen = {}; coveredBreak = null; watch = null;
   }
 
   function playerVideo() {
     var list = document.querySelectorAll('video');
     for (var i = 0; i < list.length; i++) if (list[i].id !== 'splash-screen-video') return list[i];
     return null;
+  }
+
+  // The app learns its position from the video's timeupdate event, which the browser holds back
+  // while it loads. Sending it at once lets the app notice that a break began or ended, and make
+  // the seek it postponed until after the break, before any video has loaded. Without this the TV
+  // has to load two or more places in a row, and it has got stuck on that.
+  function tellApp() { video.dispatchEvent(new Event('timeupdate')); }
+
+  // The TV sometimes stays on a frozen picture after a jump. Seeking again gets it going.
+  function keepGoing(now) {
+    var playback = state && state.playback(), ranges = [];
+    for (var i = 0; i < video.buffered.length; i++) ranges.push([video.buffered.start(i), video.buffered.end(i)]);
+    var result = core.checkProgress(watch, now, video.currentTime, !!(playback && playback.paused), ranges);
+    if (result === 'moving' || video.ended) { watch = null; return; }
+    if (result !== 'kick') return;
+    if (watch.kicks >= MAX_KICKS) { note('gav upp vid ' + core.formatTime(video.currentTime)); watch = null; return; }
+    watch.kicks++; stats.restarts++;
+    note('stod still vid ' + core.formatTime(video.currentTime) + ' (läge ' + video.readyState + (video.seeking ? ', söker' : '') + '), startar om');
+    watch.time = video.currentTime + 0.25;
+    video.currentTime = watch.time;
+    if (video.paused) { var p = video.play(); if (p && p['catch']) p['catch'](function () {}); }
   }
 
   function tick() {
@@ -300,8 +392,16 @@ var appState = (function () {
       if (!timeline || timeline.stopped) return;
     }
 
+    if (watch) keepGoing(now);
     if (!settings.skipAds) { hideCover(video); return; }
 
+    // Without knowing the whole break we go one ad at a time. No need to load each one.
+    for (var i = 0; i < MAX_ATTEMPTS && handleAds(now); i++) { /* on to the next ad */ }
+  }
+
+  // Returns true when it jumped and the app has already taken in the new position.
+  function handleAds(now) {
+    var timeline = state.timeline();
     var time = video.currentTime;
     var ad = core.currentAd(timeline, time, breaks);
     if (!ad) {
@@ -312,7 +412,7 @@ var appState = (function () {
 
     if (jump) {
       var age = now - jump.at;
-      if (core.hasLanded(jump, timeline, time, video.seeking)) {
+      if (core.hasLanded(jump, timeline, time)) {
         jump = null;
       } else if (video.seeking || time >= jump.to - 0.5) {
         // In the right place but still loading. On a slow connection, show TV4's own spinner.
@@ -329,6 +429,12 @@ var appState = (function () {
 
     // The app must notice that the break started and ended. Otherwise it still counts the
     // break as unwatched, and a seek that it postponed until after the break gets lost.
+    if (!ad.seenByApp && !timeline.isLive) {
+      tellApp();
+      timeline = state.timeline();
+      ad = core.currentAd(timeline, video.currentTime, breaks);
+      if (!ad) return false;
+    }
     if (!ad.seenByApp) {
       // The app only notices once there is a picture, so loading time doesn't count.
       if (video.readyState >= 2) firstSeen[ad.id] = firstSeen[ad.id] || now;
@@ -342,9 +448,12 @@ var appState = (function () {
     if (action.type === 'jump') {
       if (!attempts[ad.id]) { stats.jumped++; stats.last = 'jumped'; }
       attempts[ad.id] = (attempts[ad.id] || 0) + 1;
+      note((timeline.isLive ? 'live ' : '') + 'hopp ' + core.formatTime(time) + ' → ' + core.formatTime(action.to) + (ad.id.charAt(0) === 'k' ? '' : ' (en annons)'));
       jump = { to: action.to, at: now, adPlayhead: timeline.adPlayhead, playhead: timeline.playhead };
       showCover(video, '');
       video.currentTime = action.to;
+      watch = { time: action.to, since: now, moved: 0, kicks: watch ? watch.kicks : 0 };
+      if (!timeline.isLive) { tellApp(); return core.hasLanded(jump, state.timeline(), video.currentTime); }
     } else if (action.type === 'cover') {
       jump = null;
       if (coveredBreak !== ad.id) { coveredBreak = ad.id; stats.covered++; stats.last = 'covered'; }
@@ -371,6 +480,12 @@ var appState = (function () {
     ];
   }
 
+  // Which of TV4's two ad systems (or none) serves this programme.
+  function adSystem() {
+    var item = state && state.playback() && state.playback().item;
+    return (item && item.originator) || '–';
+  }
+
   function statusLines() {
     var ua = navigator.userAgent.match(/Tizen [\d.]+/);
     var chrome = navigator.userAgent.match(/Chrom(?:e|ium)\/(\d+)/) ||
@@ -380,8 +495,9 @@ var appState = (function () {
       'TV-funktioner: tizen ' + ('tizen' in window ? 'ja' : 'nej') + ', webapis ' + ('webapis' in window ? 'ja' : 'nej') +
         ' · Spelaren hittad: ' + (state ? 'ja' : video ? 'nej' : 'ingen video öppen'),
       'Överhoppade avbrott: ' + stats.jumped + ' · Täckta: ' + stats.covered + ' · Stoppade pausannonser: ' + stats.pauseAds +
-        ' · Misslyckade hopp: ' + stats.failedJumps + (stats.last.indexOf('error') === 0 ? ' · ' + stats.last : '')
-    ];
+        ' · Misslyckade hopp: ' + stats.failedJumps + ' · Omstarter: ' + stats.restarts + (stats.last.indexOf('error') === 0 ? ' · ' + stats.last : ''),
+      'Reklamsystem: ' + adSystem() + ' · Kända avbrott: ' + breaks.length + (video ? ' · Video: ' + core.formatTime(video.currentTime) + ', läge ' + video.readyState + (video.seeking ? ', söker' : '') + (video.paused ? ', pausad' : '') : '')
+    ].concat(events.length ? ['Senast: ' + events.join(' · ')] : []);
   }
 
   // Asks the TV which copy protection systems this page may use. Nothing is played or sent.
@@ -466,6 +582,6 @@ var appState = (function () {
   window.addEventListener('keydown', onKey, true);
   window.addEventListener('keyup', onKey, true);
 
-  window.__tv4play = { version: VERSION, stats: stats, settings: settings, breaks: function () { return breaks; }, state: function () { return state; } };
+  window.__tv4play = { version: VERSION, stats: stats, settings: settings, breaks: function () { return breaks; }, events: events, state: function () { return state; } };
 })();
 })();

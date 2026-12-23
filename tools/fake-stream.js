@@ -69,7 +69,21 @@ function makeLive(offset) {
 var SIGNED_OUT = 16777215;
 var PERMISSIONS = ((SIGNED_OUT + 1 + 4 + 8) * SIGNED_OUT).toString(16);
 
-function playback(id, kind) {
+// The same breaks as VOD_BREAKS in the format of TV4's other ad system, Yospace.
+function clock(seconds) { return new Date(seconds * 1000).toISOString().slice(11, 23); }
+function yospaceSession() {
+  return '<?xml version="1.0" encoding="UTF-8"?><vmap:VMAP xmlns:vmap="http://www.iab.net/videosuite/vmap" xmlns:yospace="http://www.yospace.com/extension" version="1.0">' +
+    VOD_BREAKS.map(function (b, n) {
+      return '<vmap:AdBreak breakType="linear" breakId="b' + n + '" timeOffset="' + clock(b.breakStart) + '"><vmap:AdSource><vmap:VASTAdData><VAST version="4.2">' +
+        b.ads.map(function (a, i) {
+          return '<Ad id="sim' + n + i + '_YO_sim' + n + i + '" sequence="' + (i + 1) + '"><InLine><AdSystem>sim</AdSystem><AdTitle>' + a.title + '</AdTitle><Creatives><Creative id="c' + n + i + '" sequence="1"><Linear>' +
+            '<Duration>' + clock(a.adEnd - a.adStart) + '</Duration></Linear></Creative></Creatives></InLine></Ad>';
+        }).join('') + '</VAST></vmap:VASTAdData></vmap:AdSource><vmap:Extensions><vmap:Extension type="yospace"><yospace:AdBreak duration="' + clock(b.breakEnd - b.breakStart) + '" position="' + (b.breakStart ? 'midroll' : 'preroll') + '"/></vmap:Extension></vmap:Extensions></vmap:AdBreak>';
+    }).join('') +
+    '<vmap:Extensions><vmap:Extension type="yospace"><yospace:Stream id="sim" duration="' + clock(VOD.length * SEG) + '" urlDomain="' + HOST.slice(8) + '" urlSuffix="/vod/stitched.m3u8?yo.p.si=sim"/></vmap:Extension></vmap:Extensions></vmap:VMAP>';
+}
+
+function playback(id, kind, provider) {
   var live = kind === 'live';
   function item(provider, file) {
     return { stream: 'source', provider: provider, protocol: 'hls', orientation: 'landscape', url: HOST + '/' + kind + '/' + file };
@@ -78,7 +92,7 @@ function playback(id, kind) {
     id: id, type: live ? 'channel' : 'vod', stream_mode: live ? 'live' : 'vod', is_live: live,
     pause_ad: { provider: 'freewheel', type: 'vmap', url: HOST + '/pause-ad' },
     permissions: PERMISSIONS,
-    items: [item('origin', 'origin.m3u8'), item('prism', 'session')],
+    items: [item('origin', 'origin.m3u8'), item(provider || 'prism', provider === 'yospace' ? 'yospace' : 'session')],
     tracking: {}, cdn_balancing: null, drm: [], trickplay: { standalone: null, spritesheet: [] },
     markers: [], subtitles: [],
     disclosures: { ads_without_bumpers: true, product_placement: false, ad_free_exception: false }
@@ -94,15 +108,17 @@ var PAUSE_AD = '<vmap:VMAP xmlns:vmap="http://www.iab.net/videosuite/vmap" versi
 
 // Returns a function url -> { type, body } | null.
 // hideBreaks: label the ad break list so that the module doesn't recognise it. TV4's player still does.
-function create(kind, liveOffset, hideBreaks) {
+// provider: 'prism' (default) or 'yospace', the two ad systems that TV4 uses.
+function create(kind, liveOffset, hideBreaks, provider) {
   var live = makeLive(liveOffset || 0);
   return function (url) {
     var m = /^https:\/\/api\.tv4\.playback3\.a2d\.tv\/play\/([^/?]+)/.exec(url);
-    if (m) return { type: 'application/json', body: JSON.stringify(playback(m[1], kind)) };
+    if (m) return { type: 'application/json', body: JSON.stringify(playback(m[1], kind, provider)) };
     if (url.indexOf(HOST) !== 0) return null;
     var path = url.slice(HOST.length).split('?')[0];
     if (path === '/pause-ad') return { type: 'text/xml', body: PAUSE_AD };
     if (path === '/vod/session') return { type: hideBreaks ? 'text/plain' : 'application/json', body: JSON.stringify({ manifestUrl: HOST + '/vod/stitched.m3u8', trackingData: VOD_BREAKS }) };
+    if (path === '/vod/yospace') return { type: 'text/xml', body: yospaceSession() };
     if (path === '/live/session') {
       return { type: 'application/json', body: JSON.stringify({ manifestUrl: HOST + '/live/stitched.m3u8', trackingData: live.breaks(), pollingUrl: '/live/poll', pollingInterval: 5 }) };
     }

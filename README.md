@@ -40,8 +40,8 @@ block seeking.
 
 If TV4 rebuilds its app so that the state can't be found, TV4 Play keeps working, with ads.
 
-Limits: Prism streams are simulated from the format TV4's player reads. Yospace streams are handled
-through the same player state, ad by ad, but have not been tried. Ads that are part of the broadcast
+Limits: Prism streams are simulated from the format TV4's player reads. The same goes for on-demand
+Yospace streams. Live Yospace streams are handled through the player state, but have not been tried. Ads that are part of the broadcast
 itself are only noticed if TV4 marks them.
 
 ## Development
@@ -53,7 +53,7 @@ npm ci
 npm run build
 npm run check        # build is current, ES5, manifest complete
 npm test             # decision logic and state lookup
-npm run e2e          # TV4's real app in headless Chrome with a simulated stream, about 1 minute
+npm run e2e          # TV4's real app in headless Chrome with a simulated stream, about 2 minutes
 npm run sim          # the same in a window; sign in with the QR code to try it for real
 npm run sim -- --fake=vod      # or --fake=live, --web, --no-module
 ```
@@ -65,7 +65,7 @@ After signing in, `.sim-profile/` holds the session. It is ignored by Git. Delet
 
 ## Install, update, roll back
 
-In TizenBrew: green button, *Add GitHub Module*, `jodarell/tv4play-tizen@v0.1.0`. To roll back, remove
+In TizenBrew: green button, *Add GitHub Module*, `jodarell/tv4play-tizen@v0.1.1`. To roll back, remove
 the module and add an older version. Other modules are not affected. TizenBrew loads modules from
 jsDelivr, so the repository must be public.
 
