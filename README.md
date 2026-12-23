@@ -65,7 +65,7 @@ After signing in, `.sim-profile/` holds the session. It is ignored by Git. Delet
 
 ## Install, update, roll back
 
-In TizenBrew: green button, *Add GitHub Module*, `<owner>/tv4play-tizen@<version>`. To roll back, remove
+In TizenBrew: green button, *Add GitHub Module*, `jodarell/tv4play-tizen@v0.1.0`. To roll back, remove
 the module and add an older version. Other modules are not affected. TizenBrew loads modules from
 jsDelivr, so the repository must be public.
 
