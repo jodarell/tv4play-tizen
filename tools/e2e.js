@@ -7,6 +7,7 @@ var fs = require('fs');
 var os = require('os');
 var path = require('path');
 var simulator = require('./simulator.js');
+var logo = require('../src/logo.js');
 var sleep = simulator.sleep;
 
 var PROBE = `(() => {
@@ -61,6 +62,31 @@ async function recordPlaces(sim) {
   await sim.evaluate(`(() => { window.__places = [];
     const v = document.querySelector('video:not(#splash-screen-video)');
     v.addEventListener('seeked', () => window.__places.push(v.currentTime)); })()`);
+}
+
+// The test stream has no logo. This draws TV4's into what the module reads from the picture: from
+// 8 s after each break until 4 s before the next. Breaks start on known clock times.
+async function fakeLogo(sim) {
+  await until(sim, 30, 'live playback', function (x) { return x.playing && x.live; });
+  var white = [], n = logo.SIZE;
+  for (var i = 0; i < n * n; i++) white.push(logo.white(i % n, Math.floor(i / n)));
+  await sim.evaluate(`(() => {
+    const white = ${JSON.stringify(white)}, starts = () => {
+      const t = __tv4play.state().timeline(), v = document.querySelector('video:not(#splash-screen-video)');
+      const list = __tv4play.breaks().map(b => b.start).concat((t.adBreakMarkers || []).map(m => Number(m.id)).filter(x => x > 1e9));
+      return list.map(s => ({ at: s - t.epochTime }));
+    };
+    window.__sinceAds = () => Math.min(...starts().map(s => -s.at - 20).filter(x => x > -20));
+    window.__untilAds = () => Math.min(...starts().map(s => s.at).filter(x => x > 0), 999);
+    const real = CanvasRenderingContext2D.prototype.drawImage;
+    CanvasRenderingContext2D.prototype.drawImage = function (source) {
+      real.apply(this, arguments);
+      if (!(source instanceof HTMLVideoElement)) return;
+      const on = __sinceAds() > 8 && __untilAds() > 4, p = this.createImageData(${n}, ${n});
+      for (let i = 0; i < white.length; i++) { p.data.fill(on ? 40 + 150 * white[i] : 40, 4 * i, 4 * i + 3); p.data[4 * i + 3] = 255; }
+      this.putImageData(p, 0, 0);
+    };
+  })()`);
 }
 
 // Presses fast forward on the remote until the target is well past the break, as a viewer does.
@@ -192,6 +218,46 @@ var tests = {
       return 'covered from "' + text + '" until the break ended';
     }
   },
+  'live: trailers stay covered until the logo is back': {
+    options: { fake: 'live', liveOffset: 104 },
+    run: async function (sim) {
+      await fakeLogo(sim);
+      await until(sim, 45, 'cover', function (x) { return x.cover !== null && x.ad; });
+      var log = await sim.evaluate(`new Promise(done => { const log = [], end = Date.now() + 45000;
+        const timer = setInterval(() => {
+          const c = document.getElementById('tv4play-cover'), v = document.querySelector('video:not(#splash-screen-video)');
+          log.push({ t: v.currentTime, text: c && c.textContent, muted: v.muted, sinceAds: __sinceAds() });
+          if (!c || Date.now() > end) { clearInterval(timer); done(log); }
+        }, 100); })`);
+      var times = log.map(function (x) { var m = /– (\d):(\d\d)$/.exec(x.text); return m && { t: x.t, left: m[1] * 60 + Number(m[2]) }; }).filter(Boolean);
+      // The countdown must follow the video clock: the sum of position and time left is the end of the break.
+      var ends = times.map(function (x) { return x.t + x.left; });
+      check(times.length > 50 && Math.max.apply(null, ends) - Math.min.apply(null, ends) < 1.3, 'the countdown should run evenly', ends);
+      var trailers = log.filter(function (x) { return /^Trailers/.test(x.text); });
+      check(trailers.length > 50 && trailers.every(function (x) { return x.muted; }), 'trailers should be covered and muted', trailers);
+      var last = log[log.length - 1];
+      check(last.text === null && !last.muted && last.sinceAds > 8 && last.sinceAds < 10, 'the picture should be back with the logo', last);
+      return 'even countdown, picture back ' + (last.sinceAds - 8).toFixed(1) + ' s after the logo';
+    }
+  },
+  'live: a break that is only in the list is covered, and OK shows the trailers': {
+    options: { fake: 'live', liveOffset: 104, provider: 'yospace', listOnly: true },
+    run: async function (sim) {
+      await fakeLogo(sim);
+      var s = await until(sim, 45, 'cover before the break', function (x) { return x.cover !== null; });
+      var early = -await sim.evaluate('__untilAds()');
+      check(!s.ad && s.muted && early < 0, 'the jingle before the ads should be covered', { early: early, s: s });
+      await until(sim, 15, 'countdown', function (x) { return !x.ad && /– 0:\d\d$/.test(x.cover); });
+      await until(sim, 30, 'trailers', function (x) { return /^Trailers/.test(x.cover); });
+      await sim.key('Enter', 13);
+      s = await sim.evaluate(PROBE);
+      check(s.cover === null && !s.muted && s.hash.indexOf('player') > 0, 'OK should show the trailers', s);
+      await sleep(2000);
+      s = await sim.evaluate(PROBE);
+      check(s.cover === null && !s.muted, 'they should stay visible', s);
+      return 'covered from ' + (-early).toFixed(1) + ' s before the ads';
+    }
+  },
   'live: ads are jumped when watching behind live': {
     options: { fake: 'live', liveOffset: 60 },
     run: async function (sim) {
@@ -230,12 +296,14 @@ var tests = {
       await until(sim, 30, 'programme', function (x) { return x.playing && x.time > 20; });
       await sim.key('b', 66);
       check(await sim.evaluate("/Hoppa över reklam/.test(document.getElementById('tv4play-panel').textContent)"), 'the panel should open');
-      await sim.key('ArrowDown', 40); await sim.key('ArrowDown', 40); await sim.key('Enter', 13);
+      for (var i = 0; i < 3; i++) await sim.key('ArrowDown', 40);
+      await sim.key('Enter', 13);
       await sleep(1500);
       var test = await sim.evaluate("document.getElementById('tv4play-panel').textContent.match(/Widevine: (ja|nej)/)[0]");
       check(await sim.evaluate("/Tizen 6.5 · Chromium 85/.test(document.getElementById('tv4play-panel').textContent)"), 'the TV version should be shown');
       if (process.env.SHOTS) await sim.screenshot(path.join(process.env.SHOTS, 'panel.jpg'));
-      await sim.key('ArrowUp', 38); await sim.key('ArrowUp', 38); await sim.key('Enter', 13);
+      for (i = 0; i < 3; i++) await sim.key('ArrowUp', 38);
+      await sim.key('Enter', 13);
       await sim.key('Backspace', 8);
       check(await sim.evaluate("!document.getElementById('tv4play-panel') && location.hash.indexOf('player') > 0"), 'Back should only close the panel');
       check(await sim.evaluate("JSON.parse(localStorage.getItem('tv4play-tizen')).skipAds === false"), 'the choice should be saved');

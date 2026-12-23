@@ -101,7 +101,7 @@ async function start(o) {
   cdp.on('Network.requestWillBeSent', function (p) { requests.push(p.request.url); });
   cdp.on('Runtime.exceptionThrown', function (p) { errors.push((p.exceptionDetails.exception || {}).description || p.exceptionDetails.text); });
   if (o.fake) {
-    var answer = fakeStream.create(o.fake, o.liveOffset, o.hideBreaks, o.provider, o.event);
+    var answer = fakeStream.create(o.fake, o.liveOffset, o.hideBreaks, o.provider, o.event, o.listOnly);
     cdp.on('Fetch.requestPaused', function (p) {
       if (o.slow && p.request.url.indexOf(o.slow.part) >= 0) {
         setTimeout(function () { cdp.send('Fetch.continueRequest', { requestId: p.requestId }).catch(function () {}); }, o.slow.ms);

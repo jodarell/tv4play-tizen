@@ -11,7 +11,7 @@
   var STORAGE_KEY = 'tv4play-tizen';
   var KEY = { left: 37, up: 38, right: 39, down: 40, ok: 13, back: 10009, backspace: 8, escape: 27, blue: 406 };
 
-  var settings = { skipAds: true, coverLive: true };
+  var settings = { skipAds: true, coverLive: true, hideTrailers: true };
   try {
     var saved = JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
     Object.keys(settings).forEach(function (k) { if (typeof saved[k] === 'boolean') settings[k] = saved[k]; });
@@ -20,7 +20,7 @@
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch (e) { /* keep for this session */ }
   }
 
-  var stats = { jumped: 0, covered: 0, pauseAds: 0, failedJumps: 0, restarts: 0, last: '' };
+  var stats = { jumped: 0, covered: 0, pauseAds: 0, failedJumps: 0, restarts: 0, trailers: 0, last: '' };
 
   // The latest events, shown in the panel, to make a photo of it useful when something goes wrong.
   var events = [];
@@ -103,6 +103,73 @@
     mutedByUs = false;
   }
 
+  // ---- Trailers in live programmes ----------------------------------------------------
+
+  // TV4 shows its own trailers after the ads, often for a minute or two. Nothing in the stream says
+  // when the programme is back, but the logo in the corner is only there during programmes. This is
+  // only relied on once the logo has been seen in the programme before the break.
+  var LOGO_SEEN = 5;        // times, before relying on it
+  var MAX_TRAILERS = 150;   // seconds. The longest seen was 127 s.
+  var LEAD_IN = 10;         // look for the jingle this many seconds before a listed break
+  var TRAILER_TEXT = 'Trailers – tryck OK för att visa';
+  var picture = null;
+  var look, adsEndedAt, leadIn, trailersFrom;
+
+  function resetTrailers() {
+    look = { at: 0, seen: 0, hits: 0, misses: 0, slow: 0, score: null, ms: 0, light: 0 };
+    adsEndedAt = null; leadIn = false; trailersFrom = null;
+  }
+  resetTrailers();
+
+  // Looks at the corner of the picture, at most every `interval` ms.
+  function lookForLogo(now, interval) {
+    if (now - look.at < interval || look.slow >= 5 || video.readyState < 2 || video.seeking) return;
+    look.at = now;
+    var began = performance.now(), pixels;
+    try {
+      if (!picture) {
+        var canvas = document.createElement('canvas');
+        canvas.width = canvas.height = logo.SIZE;
+        picture = canvas.getContext('2d', { willReadFrequently: true });
+      }
+      var a = logo.AREA, w = video.videoWidth, h = video.videoHeight;
+      picture.drawImage(video, a.x * w, a.y * h, a.w * w, a.h * h, 0, 0, logo.SIZE, logo.SIZE);
+      pixels = picture.getImageData(0, 0, logo.SIZE, logo.SIZE).data;
+    } catch (e) { look.slow = 5; return; } // protected video can't be read
+    look.score = logo.score(pixels);
+    look.light = pixels[0] + pixels[1] + pixels[2];
+    look.ms = performance.now() - began;
+    // Reading must never disturb playback. Give up on a TV where it is slow.
+    look.slow = look.ms > 100 ? look.slow + 1 : 0;
+    if (look.score >= logo.VISIBLE) { look.seen++; look.hits++; look.misses = 0; }
+    else { look.hits = 0; look.misses++; }
+  }
+
+  function showTrailersAgain() {
+    if (trailersFrom !== null) note('trailers dolda i ' + Math.round(video.currentTime - trailersFrom) + ' s');
+    adsEndedAt = null; trailersFrom = null;
+  }
+
+  // Called outside ads. Returns true while the picture should stay covered.
+  function hideTrailers(now, timeline) {
+    if (!timeline.isLive || !settings.coverLive || !settings.hideTrailers) { resetTrailers(); return false; }
+    var time = video.currentTime;
+    var soon = core.listedBreak(timeline, time, finished, LEAD_IN);
+    lookForLogo(now, soon || adsEndedAt !== null ? 400 : 2000);
+    var reliable = look.seen >= LOGO_SEEN && look.slow < 5;
+
+    if (adsEndedAt !== null) {
+      var passed = time - adsEndedAt;
+      if (!reliable || look.hits >= 2 || passed < -2 || passed > MAX_TRAILERS) { showTrailersAgain(); return false; }
+      if (trailersFrom === null) { trailersFrom = time; stats.trailers++; }
+      showCover(video, TRAILER_TEXT);
+      return true;
+    }
+    leadIn = !!soon && reliable && (leadIn ? !look.hits : look.misses >= 2);
+    if (leadIn) showCover(video, 'Reklampaus');
+    return leadIn;
+  }
+
   // ---- Watching the player ------------------------------------------------------------
 
   var video = null, state = null, lookAgainAt = 0;
@@ -110,6 +177,7 @@
   var attempts = {};     // jumps per break, to give up on a break that will not budge
   var firstSeen = {};    // when our own break list first said "ad"
   var coveredBreak = null;
+  var finished = null;   // live: where the latest ads ended
   var MAX_ATTEMPTS = 12; // a long break can need one jump per ad
   var watch = null;      // after a jump, until the video is running again
   var MAX_KICKS = 3;
@@ -118,6 +186,7 @@
     hideCover(video);
     video = newVideo;
     state = null; lookAgainAt = 0; jump = null; attempts = {}; firstSeen = {}; coveredBreak = null; watch = null;
+    finished = null; resetTrailers();
   }
 
   function playerVideo() {
@@ -174,11 +243,16 @@
   function handleAds(now) {
     var timeline = state.timeline();
     var time = video.currentTime;
-    var ad = core.currentAd(timeline, time, breaks);
+    if (finished !== null && time < finished - 2) finished = null; // the viewer went back
+    var ad = core.currentAd(timeline, time, breaks, finished);
     if (!ad) {
-      hideCover(video);
       jump = null; coveredBreak = null;
+      if (!hideTrailers(now, timeline)) hideCover(video);
       return;
+    }
+    if (timeline.isLive) {
+      if (ad.seenByApp) finished = time;
+      adsEndedAt = time; leadIn = false; look.hits = 0; trailersFrom = null;
     }
 
     if (jump) {
@@ -220,6 +294,7 @@
       if (!attempts[ad.id]) { stats.jumped++; stats.last = 'jumped'; }
       attempts[ad.id] = (attempts[ad.id] || 0) + 1;
       note((timeline.isLive ? 'live ' : '') + 'hopp ' + core.formatTime(time) + ' → ' + core.formatTime(action.to) + (ad.id.charAt(0) === 'k' ? '' : ' (en annons)'));
+      if (timeline.isLive) finished = adsEndedAt = action.to;
       jump = { to: action.to, at: now, adPlayhead: timeline.adPlayhead, playhead: timeline.playhead };
       showCover(video, '');
       video.currentTime = action.to;
@@ -246,6 +321,7 @@
     return [
       { label: 'Hoppa över reklam', value: settings.skipAds ? 'På' : 'Av', act: function () { settings.skipAds = !settings.skipAds; saveSettings(); } },
       { label: 'Tysta och täck reklam i direktsändning', value: settings.coverLive ? 'På' : 'Av', act: function () { settings.coverLive = !settings.coverLive; saveSettings(); } },
+      { label: 'Dölj trailers efter reklam i direktsändning', value: settings.hideTrailers ? 'På' : 'Av', act: function () { settings.hideTrailers = !settings.hideTrailers; saveSettings(); } },
       { label: 'Testa TV:ns kopieringsskydd', value: testResult || 'Tryck OK', act: testProtection },
       { label: 'Stäng', value: '', act: closePanel }
     ];
@@ -268,7 +344,9 @@
       'Överhoppade avbrott: ' + stats.jumped + ' · Täckta: ' + stats.covered + ' · Stoppade pausannonser: ' + stats.pauseAds +
         ' · Misslyckade hopp: ' + stats.failedJumps + ' · Omstarter: ' + stats.restarts + (stats.last.indexOf('error') === 0 ? ' · ' + stats.last : ''),
       'Reklamsystem: ' + adSystem() + ' · Kända avbrott: ' + breaks.length + (video ? ' · Video: ' + core.formatTime(video.currentTime) + ', läge ' + video.readyState + (video.seeking ? ', söker' : '') + (video.paused ? ', pausad' : '') : '')
-    ].concat(events.length ? ['Senast: ' + events.join(' · ')] : []);
+    ].concat(look.score === null && !look.slow ? [] : ['TV4-loggan: ' + (look.slow >= 5 ? 'kan inte läsas' : (look.score >= logo.VISIBLE ? 'syns' : 'syns inte') +
+      ' (' + look.score.toFixed(2) + ', ljus ' + look.light + ', ' + Math.round(look.ms) + ' ms)') + ' · Sedd: ' + look.seen + ' · Dolda trailers: ' + stats.trailers
+    ]).concat(events.length ? ['Senast: ' + events.join(' · ')] : []);
   }
 
   // Asks the TV which copy protection systems this page may use. Nothing is played or sent.
@@ -338,6 +416,8 @@
         else if (code === KEY.back || code === KEY.backspace || code === KEY.escape) closePanel();
         if (panel) draw();
       }
+    } else if (code === KEY.ok && trailersFrom !== null) {
+      if (e.type === 'keydown') { showTrailersAgain(); hideCover(video); }
     } else if (code === KEY.back && !('tizen' in window)) {
       // Without the TV functions the app runs in its browser mode, where Back is Backspace.
       var copy = new KeyboardEvent(e.type, { bubbles: true, cancelable: true });

@@ -58,23 +58,53 @@ var core = (function () {
     return null;
   }
 
+  // Live: where in the video a break in the app's list starts and ends, or null. Its id says when it
+  // starts: a position in the video, or seconds since 1970. Its start and end can't be compared with
+  // timeline.playhead: that follows the newest video, some 20 s ahead of the picture, in steps of 4 s.
+  function placeLive(marker, timeline, videoTime) {
+    var start = Number(marker.id), length = marker.end - marker.start;
+    if (!isNumber(start) || !(length > 0) || !marker.id) return null;
+    if (start > 1e9) {
+      if (!isNumber(timeline.epochTime)) return null;
+      start = videoTime + start - timeline.epochTime;
+    }
+    return { start: start, end: start + length };
+  }
+
+  // Live: the listed break that a position is in, or that starts within `ahead` seconds. The list
+  // can be about 4 s late compared with the video, so the app's own marker comes first.
+  // finished: where the latest ads ended. Breaks from before that are over.
+  function listedBreak(timeline, videoTime, finished, ahead) {
+    var list = timeline.isLive && timeline.adBreakMarkers || [];
+    for (var i = list.length - 1; i >= 0; i--) {
+      var b = placeLive(list[i], timeline, videoTime);
+      if (b && videoTime >= b.start - (ahead || 0) && videoTime < b.end &&
+          !(isNumber(finished) && b.start < finished)) return b;
+    }
+    return null;
+  }
+
   // timeline: the app's own player state. videoTime: position in the video element.
+  // finished: see listedBreak.
   // Returns null outside ads, otherwise { id, remaining, seenByApp }.
   // remaining is null when nothing says how long the ads last.
-  function currentAd(timeline, videoTime, breaks) {
+  function currentAd(timeline, videoTime, breaks, finished) {
     var live = !!timeline.isLive;
     var marker = timeline.adBreakMarker;
     var ad = timeline.videoAd;
     var clock = live ? timeline.epochTime : videoTime;
     var known = breakAt(breaks, clock);
-    if (!marker && !ad && !known) return null;
+    if (!marker && !ad && !known) {
+      // Tuning in during a break: the app doesn't always announce it, but it is in the list.
+      var listed = listedBreak(timeline, videoTime, finished);
+      return listed && { id: 'l' + Math.round(listed.start), remaining: listed.end - videoTime, seenByApp: false };
+    }
 
     var remaining = null;
+    // On demand, markers leave the ads out, so there they say nothing about how long a break lasts.
+    var place = live && marker ? placeLive(marker, timeline, videoTime) : null;
     if (known) remaining = known.end - clock;
-    // Live markers count along the same line as playhead. On demand they leave the ads out,
-    // so there they say nothing about how long a break lasts.
-    else if (live && marker && isNumber(marker.end) && isNumber(timeline.playhead) &&
-             marker.end > timeline.playhead) remaining = marker.end - timeline.playhead;
+    else if (place && videoTime >= place.start - 2 && videoTime < place.end) remaining = place.end - videoTime;
     // Only the current ad is known, not the whole break: go one ad at a time.
     else if (ad && isNumber(ad.duration) && isNumber(timeline.adPlayhead)) {
       remaining = Math.max(0, ad.duration - timeline.adPlayhead);
@@ -145,12 +175,93 @@ var core = (function () {
     breaksFromYospace: breaksFromYospace,
     mergeBreaks: mergeBreaks,
     breakAt: breakAt,
+    listedBreak: listedBreak,
     currentAd: currentAd,
     decide: decide,
     hasLanded: hasLanded,
     checkProgress: checkProgress,
     formatTime: formatTime
   };
+})();
+
+// Recognises TV4's logo in the top right corner of the picture: a see-through white disc with a
+// "4" cut out. It is there during live programmes but not during ads and trailers, and nothing in
+// the stream says when trailers end. No DOM here, so that it can be tested in Node.
+var logo = (function () {
+  'use strict';
+
+  // The part of the picture to look at, as shares of its width and height, and the size in pixels
+  // it should be scaled to. The shape below uses the same pixels.
+  var SIZE = 48;
+  var AREA = { x: 930.5 / 1024, y: 30.5 / 576, w: 48 / 1024, h: 48 / 576 };
+  var CENTRE = { x: 24, y: 24, r: 17.5 };
+  var FOUR = [[29.5, 9.5], [29.5, 29.5], [32.25, 29.5], [32.25, 34.25], [29.5, 34.25], [29.5, 37.4], [24.9, 37.4], [24.9, 34.25], [12.6, 34.25]];
+  var HOLE = [[24.9, 23.25], [24.9, 29.5], [20.75, 29.5]];
+
+  // Scores in 30 minutes of a live show, one picture a second: 0.24 or more with the logo, except
+  // on a plain white picture, and 0.27 or less without it.
+  var VISIBLE = 0.5;
+
+  function inside(shape, x, y) {
+    var result = false;
+    for (var i = 0, j = shape.length - 1; i < shape.length; j = i++) {
+      var a = shape[i], b = shape[j];
+      if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) result = !result;
+    }
+    return result;
+  }
+
+  // How much of a pixel the white part covers, 0 to 1.
+  function white(px, py) {
+    var n = 0;
+    for (var i = 0; i < 16; i++) {
+      var x = px + (i % 4 + 0.5) / 4, y = py + (Math.floor(i / 4) + 0.5) / 4;
+      var dx = x - CENTRE.x, dy = y - CENTRE.y;
+      if (dx * dx + dy * dy < CENTRE.r * CENTRE.r && (!inside(FOUR, x, y) || inside(HOLE, x, y))) n++;
+    }
+    return n / 16;
+  }
+
+  // Pairs of nearby pixels on either side of the logo's edges: [white side, other side]. The disc's
+  // own edge and the edges of the "4" are kept apart, because other channels have round logos too.
+  function edges() {
+    var map = [], out = { disc: [], four: [] }, i;
+    for (i = 0; i < SIZE * SIZE; i++) map.push(white(i % SIZE, Math.floor(i / SIZE)));
+    function add(a, b, x, y) {
+      var difference = map[a] - map[b];
+      if (Math.abs(difference) <= 0.8) return;
+      var dx = x + 0.5 - CENTRE.x, dy = y + 0.5 - CENTRE.y;
+      var part = Math.sqrt(dx * dx + dy * dy) > CENTRE.r - 1.5 ? out.disc : out.four;
+      part.push(difference > 0 ? [a, b] : [b, a]);
+    }
+    for (var y = 1; y < SIZE - 1; y++) {
+      for (var x = 1; x < SIZE - 1; x++) {
+        i = y * SIZE + x;
+        add(i + 1, i - 1, x, y);
+        add(i + SIZE, i - SIZE, x, y);
+      }
+    }
+    return out;
+  }
+
+  var pairs = null;
+
+  // pixels: SIZE x SIZE pixels, four numbers each, as a canvas gives them. 1 = every edge of the
+  // logo is there, around 0 = no logo.
+  function score(pixels) {
+    pairs = pairs || edges();
+    function light(i) { return 0.299 * pixels[4 * i] + 0.587 * pixels[4 * i + 1] + 0.114 * pixels[4 * i + 2]; }
+    function part(list) {
+      var sum = 0;
+      for (var i = 0; i < list.length; i++) {
+        sum += Math.max(-1, Math.min(1, (light(list[i][0]) - light(list[i][1])) / 12));
+      }
+      return sum / list.length;
+    }
+    return Math.min(part(pairs.disc), part(pairs.four));
+  }
+
+  return { SIZE: SIZE, AREA: AREA, VISIBLE: VISIBLE, white: white, score: score };
 })();
 
 // Finds the TV4 app's own player state. The app keeps it in shared state objects ("atoms")
@@ -235,12 +346,12 @@ var appState = (function () {
   if (window.top !== window || window.__tv4play) return;
   if (!/(^|\.)(tv4play\.se|smart-tv\.a2d\.tv)$/.test(location.hostname)) return;
 
-  var VERSION = '0.1.2';
+  var VERSION = '0.1.3';
   var TICK = 150;
   var STORAGE_KEY = 'tv4play-tizen';
   var KEY = { left: 37, up: 38, right: 39, down: 40, ok: 13, back: 10009, backspace: 8, escape: 27, blue: 406 };
 
-  var settings = { skipAds: true, coverLive: true };
+  var settings = { skipAds: true, coverLive: true, hideTrailers: true };
   try {
     var saved = JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
     Object.keys(settings).forEach(function (k) { if (typeof saved[k] === 'boolean') settings[k] = saved[k]; });
@@ -249,7 +360,7 @@ var appState = (function () {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch (e) { /* keep for this session */ }
   }
 
-  var stats = { jumped: 0, covered: 0, pauseAds: 0, failedJumps: 0, restarts: 0, last: '' };
+  var stats = { jumped: 0, covered: 0, pauseAds: 0, failedJumps: 0, restarts: 0, trailers: 0, last: '' };
 
   // The latest events, shown in the panel, to make a photo of it useful when something goes wrong.
   var events = [];
@@ -332,6 +443,73 @@ var appState = (function () {
     mutedByUs = false;
   }
 
+  // ---- Trailers in live programmes ----------------------------------------------------
+
+  // TV4 shows its own trailers after the ads, often for a minute or two. Nothing in the stream says
+  // when the programme is back, but the logo in the corner is only there during programmes. This is
+  // only relied on once the logo has been seen in the programme before the break.
+  var LOGO_SEEN = 5;        // times, before relying on it
+  var MAX_TRAILERS = 150;   // seconds. The longest seen was 127 s.
+  var LEAD_IN = 10;         // look for the jingle this many seconds before a listed break
+  var TRAILER_TEXT = 'Trailers – tryck OK för att visa';
+  var picture = null;
+  var look, adsEndedAt, leadIn, trailersFrom;
+
+  function resetTrailers() {
+    look = { at: 0, seen: 0, hits: 0, misses: 0, slow: 0, score: null, ms: 0, light: 0 };
+    adsEndedAt = null; leadIn = false; trailersFrom = null;
+  }
+  resetTrailers();
+
+  // Looks at the corner of the picture, at most every `interval` ms.
+  function lookForLogo(now, interval) {
+    if (now - look.at < interval || look.slow >= 5 || video.readyState < 2 || video.seeking) return;
+    look.at = now;
+    var began = performance.now(), pixels;
+    try {
+      if (!picture) {
+        var canvas = document.createElement('canvas');
+        canvas.width = canvas.height = logo.SIZE;
+        picture = canvas.getContext('2d', { willReadFrequently: true });
+      }
+      var a = logo.AREA, w = video.videoWidth, h = video.videoHeight;
+      picture.drawImage(video, a.x * w, a.y * h, a.w * w, a.h * h, 0, 0, logo.SIZE, logo.SIZE);
+      pixels = picture.getImageData(0, 0, logo.SIZE, logo.SIZE).data;
+    } catch (e) { look.slow = 5; return; } // protected video can't be read
+    look.score = logo.score(pixels);
+    look.light = pixels[0] + pixels[1] + pixels[2];
+    look.ms = performance.now() - began;
+    // Reading must never disturb playback. Give up on a TV where it is slow.
+    look.slow = look.ms > 100 ? look.slow + 1 : 0;
+    if (look.score >= logo.VISIBLE) { look.seen++; look.hits++; look.misses = 0; }
+    else { look.hits = 0; look.misses++; }
+  }
+
+  function showTrailersAgain() {
+    if (trailersFrom !== null) note('trailers dolda i ' + Math.round(video.currentTime - trailersFrom) + ' s');
+    adsEndedAt = null; trailersFrom = null;
+  }
+
+  // Called outside ads. Returns true while the picture should stay covered.
+  function hideTrailers(now, timeline) {
+    if (!timeline.isLive || !settings.coverLive || !settings.hideTrailers) { resetTrailers(); return false; }
+    var time = video.currentTime;
+    var soon = core.listedBreak(timeline, time, finished, LEAD_IN);
+    lookForLogo(now, soon || adsEndedAt !== null ? 400 : 2000);
+    var reliable = look.seen >= LOGO_SEEN && look.slow < 5;
+
+    if (adsEndedAt !== null) {
+      var passed = time - adsEndedAt;
+      if (!reliable || look.hits >= 2 || passed < -2 || passed > MAX_TRAILERS) { showTrailersAgain(); return false; }
+      if (trailersFrom === null) { trailersFrom = time; stats.trailers++; }
+      showCover(video, TRAILER_TEXT);
+      return true;
+    }
+    leadIn = !!soon && reliable && (leadIn ? !look.hits : look.misses >= 2);
+    if (leadIn) showCover(video, 'Reklampaus');
+    return leadIn;
+  }
+
   // ---- Watching the player ------------------------------------------------------------
 
   var video = null, state = null, lookAgainAt = 0;
@@ -339,6 +517,7 @@ var appState = (function () {
   var attempts = {};     // jumps per break, to give up on a break that will not budge
   var firstSeen = {};    // when our own break list first said "ad"
   var coveredBreak = null;
+  var finished = null;   // live: where the latest ads ended
   var MAX_ATTEMPTS = 12; // a long break can need one jump per ad
   var watch = null;      // after a jump, until the video is running again
   var MAX_KICKS = 3;
@@ -347,6 +526,7 @@ var appState = (function () {
     hideCover(video);
     video = newVideo;
     state = null; lookAgainAt = 0; jump = null; attempts = {}; firstSeen = {}; coveredBreak = null; watch = null;
+    finished = null; resetTrailers();
   }
 
   function playerVideo() {
@@ -403,11 +583,16 @@ var appState = (function () {
   function handleAds(now) {
     var timeline = state.timeline();
     var time = video.currentTime;
-    var ad = core.currentAd(timeline, time, breaks);
+    if (finished !== null && time < finished - 2) finished = null; // the viewer went back
+    var ad = core.currentAd(timeline, time, breaks, finished);
     if (!ad) {
-      hideCover(video);
       jump = null; coveredBreak = null;
+      if (!hideTrailers(now, timeline)) hideCover(video);
       return;
+    }
+    if (timeline.isLive) {
+      if (ad.seenByApp) finished = time;
+      adsEndedAt = time; leadIn = false; look.hits = 0; trailersFrom = null;
     }
 
     if (jump) {
@@ -449,6 +634,7 @@ var appState = (function () {
       if (!attempts[ad.id]) { stats.jumped++; stats.last = 'jumped'; }
       attempts[ad.id] = (attempts[ad.id] || 0) + 1;
       note((timeline.isLive ? 'live ' : '') + 'hopp ' + core.formatTime(time) + ' → ' + core.formatTime(action.to) + (ad.id.charAt(0) === 'k' ? '' : ' (en annons)'));
+      if (timeline.isLive) finished = adsEndedAt = action.to;
       jump = { to: action.to, at: now, adPlayhead: timeline.adPlayhead, playhead: timeline.playhead };
       showCover(video, '');
       video.currentTime = action.to;
@@ -475,6 +661,7 @@ var appState = (function () {
     return [
       { label: 'Hoppa över reklam', value: settings.skipAds ? 'På' : 'Av', act: function () { settings.skipAds = !settings.skipAds; saveSettings(); } },
       { label: 'Tysta och täck reklam i direktsändning', value: settings.coverLive ? 'På' : 'Av', act: function () { settings.coverLive = !settings.coverLive; saveSettings(); } },
+      { label: 'Dölj trailers efter reklam i direktsändning', value: settings.hideTrailers ? 'På' : 'Av', act: function () { settings.hideTrailers = !settings.hideTrailers; saveSettings(); } },
       { label: 'Testa TV:ns kopieringsskydd', value: testResult || 'Tryck OK', act: testProtection },
       { label: 'Stäng', value: '', act: closePanel }
     ];
@@ -497,7 +684,9 @@ var appState = (function () {
       'Överhoppade avbrott: ' + stats.jumped + ' · Täckta: ' + stats.covered + ' · Stoppade pausannonser: ' + stats.pauseAds +
         ' · Misslyckade hopp: ' + stats.failedJumps + ' · Omstarter: ' + stats.restarts + (stats.last.indexOf('error') === 0 ? ' · ' + stats.last : ''),
       'Reklamsystem: ' + adSystem() + ' · Kända avbrott: ' + breaks.length + (video ? ' · Video: ' + core.formatTime(video.currentTime) + ', läge ' + video.readyState + (video.seeking ? ', söker' : '') + (video.paused ? ', pausad' : '') : '')
-    ].concat(events.length ? ['Senast: ' + events.join(' · ')] : []);
+    ].concat(look.score === null && !look.slow ? [] : ['TV4-loggan: ' + (look.slow >= 5 ? 'kan inte läsas' : (look.score >= logo.VISIBLE ? 'syns' : 'syns inte') +
+      ' (' + look.score.toFixed(2) + ', ljus ' + look.light + ', ' + Math.round(look.ms) + ' ms)') + ' · Sedd: ' + look.seen + ' · Dolda trailers: ' + stats.trailers
+    ]).concat(events.length ? ['Senast: ' + events.join(' · ')] : []);
   }
 
   // Asks the TV which copy protection systems this page may use. Nothing is played or sent.
@@ -567,6 +756,8 @@ var appState = (function () {
         else if (code === KEY.back || code === KEY.backspace || code === KEY.escape) closePanel();
         if (panel) draw();
       }
+    } else if (code === KEY.ok && trailersFrom !== null) {
+      if (e.type === 'keydown') { showTrailersAgain(); hideCover(video); }
     } else if (code === KEY.back && !('tizen' in window)) {
       // Without the TV functions the app runs in its browser mode, where Back is Backspace.
       var copy = new KeyboardEvent(e.type, { bubbles: true, cancelable: true });

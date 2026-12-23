@@ -53,9 +53,33 @@ test('live, far enough behind: jumped. Not if the jump would end too close to li
   assert.equal(run(live(Object.assign({ duration: 3030 + core.LIVE_MARGIN - 1 }, ad)), 500, breaks).type, 'cover');
 });
 
-test('live with only a marker: its end counts along the same line as playhead', () => {
-  const t = live({ playhead: 274, duration: 275, adBreakMarker: { id: '280', start: 270, end: 290 } });
-  assert.deepEqual(run(t, 284), { type: 'cover', remaining: 16 });
+test('live with only a marker: its id says where in the video it starts, whatever the playhead says', () => {
+  const marker = { id: '1853.372', start: 14766, end: 15126 }; // from a real break
+  // The real playhead went from 17 to 28 s ahead and back during that break.
+  [14789.8, 14811.9, 14834.7, 14834.3].forEach((playhead, i) => {
+    const t = live({ playhead, duration: playhead + 1, adBreakMarker: marker, videoAd: { duration: 20 }, adPlayhead: 1 });
+    const a = run(t, 1864.4 + i);
+    assert.equal(a.type, 'cover');
+    assert.ok(Math.abs(a.remaining - (348.972 - i)) < 0.001);
+  });
+});
+
+test('live: a marker that starts somewhere else is not trusted, the current ad is', () => {
+  const t = live({ adBreakMarker: { id: '50', start: 270, end: 290 }, videoAd: { duration: 20 }, adPlayhead: 5 });
+  assert.deepEqual(run(t, 284), { type: 'cover', remaining: 15 });
+});
+
+test('live: a listed break that the app has not announced is found, but not after it has ended', () => {
+  const t = live({ adBreakMarkers: [{ id: '999000', start: 0, end: 60 }, { id: '999990', start: 1000, end: 1060 }] });
+  t.epochTime = 1e9 + 1000000;
+  t.adBreakMarkers.forEach((m) => { m.id = String(1e9 + Number(m.id)); });
+  const ad = core.currentAd(t, 500, [], null);
+  assert.deepEqual([ad.remaining, ad.seenByApp], [50, false]);
+  assert.equal(core.currentAd(t, 500, [], 495), null);
+  t.epochTime -= 15;
+  assert.equal(core.currentAd(t, 485, [], null), null);
+  assert.equal(core.listedBreak(t, 485, null, 10).start, 490);
+  assert.equal(core.listedBreak(t, 485, null, 2), null);
 });
 
 test('covering live ads can be switched off, and jumps that never land end in a cover', () => {

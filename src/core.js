@@ -56,23 +56,53 @@ var core = (function () {
     return null;
   }
 
+  // Live: where in the video a break in the app's list starts and ends, or null. Its id says when it
+  // starts: a position in the video, or seconds since 1970. Its start and end can't be compared with
+  // timeline.playhead: that follows the newest video, some 20 s ahead of the picture, in steps of 4 s.
+  function placeLive(marker, timeline, videoTime) {
+    var start = Number(marker.id), length = marker.end - marker.start;
+    if (!isNumber(start) || !(length > 0) || !marker.id) return null;
+    if (start > 1e9) {
+      if (!isNumber(timeline.epochTime)) return null;
+      start = videoTime + start - timeline.epochTime;
+    }
+    return { start: start, end: start + length };
+  }
+
+  // Live: the listed break that a position is in, or that starts within `ahead` seconds. The list
+  // can be about 4 s late compared with the video, so the app's own marker comes first.
+  // finished: where the latest ads ended. Breaks from before that are over.
+  function listedBreak(timeline, videoTime, finished, ahead) {
+    var list = timeline.isLive && timeline.adBreakMarkers || [];
+    for (var i = list.length - 1; i >= 0; i--) {
+      var b = placeLive(list[i], timeline, videoTime);
+      if (b && videoTime >= b.start - (ahead || 0) && videoTime < b.end &&
+          !(isNumber(finished) && b.start < finished)) return b;
+    }
+    return null;
+  }
+
   // timeline: the app's own player state. videoTime: position in the video element.
+  // finished: see listedBreak.
   // Returns null outside ads, otherwise { id, remaining, seenByApp }.
   // remaining is null when nothing says how long the ads last.
-  function currentAd(timeline, videoTime, breaks) {
+  function currentAd(timeline, videoTime, breaks, finished) {
     var live = !!timeline.isLive;
     var marker = timeline.adBreakMarker;
     var ad = timeline.videoAd;
     var clock = live ? timeline.epochTime : videoTime;
     var known = breakAt(breaks, clock);
-    if (!marker && !ad && !known) return null;
+    if (!marker && !ad && !known) {
+      // Tuning in during a break: the app doesn't always announce it, but it is in the list.
+      var listed = listedBreak(timeline, videoTime, finished);
+      return listed && { id: 'l' + Math.round(listed.start), remaining: listed.end - videoTime, seenByApp: false };
+    }
 
     var remaining = null;
+    // On demand, markers leave the ads out, so there they say nothing about how long a break lasts.
+    var place = live && marker ? placeLive(marker, timeline, videoTime) : null;
     if (known) remaining = known.end - clock;
-    // Live markers count along the same line as playhead. On demand they leave the ads out,
-    // so there they say nothing about how long a break lasts.
-    else if (live && marker && isNumber(marker.end) && isNumber(timeline.playhead) &&
-             marker.end > timeline.playhead) remaining = marker.end - timeline.playhead;
+    else if (place && videoTime >= place.start - 2 && videoTime < place.end) remaining = place.end - videoTime;
     // Only the current ad is known, not the whole break: go one ad at a time.
     else if (ad && isNumber(ad.duration) && isNumber(timeline.adPlayhead)) {
       remaining = Math.max(0, ad.duration - timeline.adPlayhead);
@@ -143,6 +173,7 @@ var core = (function () {
     breaksFromYospace: breaksFromYospace,
     mergeBreaks: mergeBreaks,
     breakAt: breakAt,
+    listedBreak: listedBreak,
     currentAd: currentAd,
     decide: decide,
     hasLanded: hasLanded,

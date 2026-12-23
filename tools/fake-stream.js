@@ -59,6 +59,17 @@ function makeLive(offset) {
         if (((n % CYCLE) + CYCLE) % CYCLE === 0) out.push(adBreak(base + n * SEG, ADS, SEG));
       }
       return out;
+    },
+    // The same breaks in the list that TV4's timeline is drawn from.
+    info: function () {
+      function iso(n) { return new Date((base + n * SEG) * 1000).toISOString(); }
+      var last = newest() + 1, first = last - WINDOW;
+      return {
+        startTime: iso(first), liveEdge: iso(last), durationMs: WINDOW * SEG * 1000, ended: false,
+        adBreaks: this.breaks().map(function (b) {
+          return { adStart: new Date(b.breakStart * 1000).toISOString(), adEnd: new Date(b.breakEnd * 1000).toISOString() };
+        })
+      };
     }
   };
 }
@@ -83,12 +94,13 @@ function yospaceSession() {
     '<vmap:Extensions><vmap:Extension type="yospace"><yospace:Stream id="sim" duration="' + clock(VOD.length * SEG) + '" urlDomain="' + HOST.slice(8) + '" urlSuffix="/vod/stitched.m3u8?yo.p.si=sim"/></vmap:Extension></vmap:Extensions></vmap:VMAP>';
 }
 
-function playback(id, kind, provider, event) {
+function playback(id, kind, provider, event, listOnly) {
   var live = kind === 'live';
   function item(provider, file) {
     return { stream: 'source', provider: provider, protocol: 'hls', orientation: 'landscape', url: HOST + '/' + kind + '/' + file };
   }
   return {
+    stream_info_url: listOnly ? HOST + '/live/info' : undefined,
     id: id, type: event ? 'event' : live ? 'channel' : 'vod', stream_mode: event || (live ? 'live' : 'vod'), is_live: live,
     pause_ad: { provider: 'freewheel', type: 'vmap', url: HOST + '/pause-ad' },
     permissions: PERMISSIONS,
@@ -109,17 +121,20 @@ var PAUSE_AD = '<vmap:VMAP xmlns:vmap="http://www.iab.net/videosuite/vmap" versi
 // Returns a function url -> { type, body } | null.
 // hideBreaks: label the ad break list so that the module doesn't recognise it. TV4's player still does.
 // provider: 'prism' (default) or 'yospace', the two ad systems that TV4 uses.
+// listOnly: live breaks are only in TV4's list of breaks, as when tuning in during a break. Needs
+// provider 'yospace', because TV4's app doesn't load the list with the other system.
 // event: 'live' or 'dvr' makes the live stream a single live show instead of a TV channel.
-function create(kind, liveOffset, hideBreaks, provider, event) {
+function create(kind, liveOffset, hideBreaks, provider, event, listOnly) {
   var live = makeLive(liveOffset || 0);
   return function (url) {
     var m = /^https:\/\/api\.tv4\.playback3\.a2d\.tv\/play\/([^/?]+)/.exec(url);
-    if (m) return { type: 'application/json', body: JSON.stringify(playback(m[1], kind, provider, event)) };
+    if (m) return { type: 'application/json', body: JSON.stringify(playback(m[1], kind, provider, event, listOnly)) };
     if (url.indexOf(HOST) !== 0) return null;
     var path = url.slice(HOST.length).split('?')[0];
     if (path === '/pause-ad') return { type: 'text/xml', body: PAUSE_AD };
     if (path === '/vod/session') return { type: hideBreaks ? 'text/plain' : 'application/json', body: JSON.stringify({ manifestUrl: HOST + '/vod/stitched.m3u8', trackingData: VOD_BREAKS }) };
     if (path === '/vod/yospace') return { type: 'text/xml', body: yospaceSession() };
+    if (path === '/live/info') return { type: 'application/json', body: JSON.stringify(live.info()) };
     if (path === '/live/session') {
       return { type: 'application/json', body: JSON.stringify({ manifestUrl: HOST + '/live/stitched.m3u8', trackingData: live.breaks(), pollingUrl: '/live/poll', pollingInterval: 5 }) };
     }
