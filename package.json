@@ -1,10 +1,10 @@
 {
   "name": "tv4play-tizen",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Skips, mutes and covers ads in TV4 Play's own Samsung TV app. TizenBrew site modification module.",
   "packageType": "mods",
   "appName": "TV4 Play (ad-free)",
-  "websiteURL": "https://sstv-hero.tv4play.se/",
+  "websiteURL": "https://app.smart-tv.a2d.tv/tv4.html",
   "main": "dist/tv4play.js",
   "keys": [
     "MediaPlayPause",

@@ -206,6 +206,16 @@ var tests = {
       return 'jumped, still ' + Math.round(s.duration - s.playhead) + ' s behind live';
     }
   },
+  'live video may be loaded from the address we open': {
+    // TV4's live server only allows some addresses. Its Samsung address (sstv-hero.tv4play.se) is not
+    // one of them, and live shows fail there, because a page in TizenBrew follows the browser's rules.
+    options: {},
+    run: async function (sim) {
+      var ok = await sim.evaluate("fetch('https://live.streaming.a2d.tv/content/event/0/cmaf.m3u8').then(() => true, () => false)");
+      check(ok, 'TV4\'s live server should allow ' + await sim.evaluate('location.origin'));
+      return 'allowed';
+    }
+  },
   'live show: starts and plays': {
     options: { fake: 'live', event: 'live', liveOffset: 60, tizen: false },
     run: async function (sim) {

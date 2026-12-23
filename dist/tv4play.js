@@ -235,7 +235,7 @@ var appState = (function () {
   if (window.top !== window || window.__tv4play) return;
   if (!/(^|\.)(tv4play\.se|smart-tv\.a2d\.tv)$/.test(location.hostname)) return;
 
-  var VERSION = '0.1.1';
+  var VERSION = '0.1.2';
   var TICK = 150;
   var STORAGE_KEY = 'tv4play-tizen';
   var KEY = { left: 37, up: 38, right: 39, down: 40, ok: 13, back: 10009, backspace: 8, escape: 27, blue: 406 };
