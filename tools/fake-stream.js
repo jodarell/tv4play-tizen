@@ -83,13 +83,13 @@ function yospaceSession() {
     '<vmap:Extensions><vmap:Extension type="yospace"><yospace:Stream id="sim" duration="' + clock(VOD.length * SEG) + '" urlDomain="' + HOST.slice(8) + '" urlSuffix="/vod/stitched.m3u8?yo.p.si=sim"/></vmap:Extension></vmap:Extensions></vmap:VMAP>';
 }
 
-function playback(id, kind, provider) {
+function playback(id, kind, provider, event) {
   var live = kind === 'live';
   function item(provider, file) {
     return { stream: 'source', provider: provider, protocol: 'hls', orientation: 'landscape', url: HOST + '/' + kind + '/' + file };
   }
   return {
-    id: id, type: live ? 'channel' : 'vod', stream_mode: live ? 'live' : 'vod', is_live: live,
+    id: id, type: event ? 'event' : live ? 'channel' : 'vod', stream_mode: event || (live ? 'live' : 'vod'), is_live: live,
     pause_ad: { provider: 'freewheel', type: 'vmap', url: HOST + '/pause-ad' },
     permissions: PERMISSIONS,
     items: [item('origin', 'origin.m3u8'), item(provider || 'prism', provider === 'yospace' ? 'yospace' : 'session')],
@@ -109,11 +109,12 @@ var PAUSE_AD = '<vmap:VMAP xmlns:vmap="http://www.iab.net/videosuite/vmap" versi
 // Returns a function url -> { type, body } | null.
 // hideBreaks: label the ad break list so that the module doesn't recognise it. TV4's player still does.
 // provider: 'prism' (default) or 'yospace', the two ad systems that TV4 uses.
-function create(kind, liveOffset, hideBreaks, provider) {
+// event: 'live' or 'dvr' makes the live stream a single live show instead of a TV channel.
+function create(kind, liveOffset, hideBreaks, provider, event) {
   var live = makeLive(liveOffset || 0);
   return function (url) {
     var m = /^https:\/\/api\.tv4\.playback3\.a2d\.tv\/play\/([^/?]+)/.exec(url);
-    if (m) return { type: 'application/json', body: JSON.stringify(playback(m[1], kind, provider)) };
+    if (m) return { type: 'application/json', body: JSON.stringify(playback(m[1], kind, provider, event)) };
     if (url.indexOf(HOST) !== 0) return null;
     var path = url.slice(HOST.length).split('?')[0];
     if (path === '/pause-ad') return { type: 'text/xml', body: PAUSE_AD };

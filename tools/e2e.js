@@ -206,6 +206,14 @@ var tests = {
       return 'jumped, still ' + Math.round(s.duration - s.playhead) + ' s behind live';
     }
   },
+  'live show: starts and plays': {
+    options: { fake: 'live', event: 'live', liveOffset: 60, tizen: false },
+    run: async function (sim) {
+      var s = await until(sim, 30, 'a live show', function (x) { return x.playing && x.live && x.playhead > 0; });
+      check(!s.muted && s.cover === null, 'should play with picture and sound', s);
+      return 'plays';
+    }
+  },
   'settings: the blue button turns skipping off': {
     options: { fake: 'vod' },
     run: async function (sim) {
