@@ -1,0 +1,31 @@
+{
+  "name": "tv4play-tizen",
+  "version": "0.1.0",
+  "description": "Skips, mutes and covers ads in TV4 Play's own Samsung TV app. TizenBrew site modification module.",
+  "packageType": "mods",
+  "appName": "TV4 Play (ad-free)",
+  "websiteURL": "https://sstv-hero.tv4play.se/",
+  "main": "dist/tv4play.js",
+  "keys": [
+    "MediaPlayPause",
+    "MediaPlay",
+    "MediaPause",
+    "MediaStop",
+    "MediaRewind",
+    "MediaFastForward",
+    "ColorF3Blue"
+  ],
+  "scripts": {
+    "build": "node scripts/build.js",
+    "check": "node scripts/check.js",
+    "test": "node --test test/",
+    "e2e": "node --experimental-websocket tools/e2e.js",
+    "sim": "node --experimental-websocket tools/simulator.js"
+  },
+  "keywords": ["tizenbrew", "tizen", "tv4play"],
+  "license": "MIT",
+  "private": true,
+  "devDependencies": {
+    "acorn": "^8.14.0"
+  }
+}

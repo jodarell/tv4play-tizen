@@ -1,0 +1,24 @@
+# TVs that follow a version range (…@1) pick up new v1.x tags by themselves, so a broken
+# release would stop the app there. Every push is checked first.
+name: Check and test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
